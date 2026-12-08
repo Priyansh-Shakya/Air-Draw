@@ -58,10 +58,11 @@ class MainActivity : AppCompatActivity(), CaptureService.HandListener {
         drawingView.onModeChanged = { mode ->
             statusText.text = when (mode) {
                 DrawingView.Mode.NO_HAND -> "Show your hand to the camera"
-                DrawingView.Mode.HOVER -> "Pinch = draw | Peace = erase | Spread hand = zoom"
-                DrawingView.Mode.DRAW -> "Drawing"
-                DrawingView.Mode.ERASE -> "Erasing"
-                DrawingView.Mode.ZOOM -> "Zoom: open wider = in, close hand = out, fist = exit"
+                DrawingView.Mode.HOVER -> "Hover (Open Palm = Safe)"
+                DrawingView.Mode.DRAW -> "Drawing (Pinch)"
+                DrawingView.Mode.ERASE -> "Erasing (Peace Sign)"
+                DrawingView.Mode.ZOOM -> "Zoom (Spread Hand)"
+                DrawingView.Mode.PAN -> "Panning / Dragging Board (Fist)"
             }
         }
         drawingView.onDebug = { debugText.text = it }
@@ -136,10 +137,9 @@ class MainActivity : AppCompatActivity(), CaptureService.HandListener {
 
     // ---- CaptureService.HandListener ----
 
-    override fun onResults(landmarks: List<NormalizedLandmark>?, imageWidth: Int, imageHeight: Int) {
+    override fun onResults(allLandmarks: List<List<NormalizedLandmark>>, imageWidth: Int, imageHeight: Int) {
         runOnUiThread {
-            if (landmarks == null) drawingView.onHandLost()
-            else drawingView.onHand(landmarks, imageWidth, imageHeight)
+            drawingView.onHands(allLandmarks, imageWidth, imageHeight)
         }
     }
 

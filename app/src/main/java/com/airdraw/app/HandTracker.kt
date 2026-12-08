@@ -14,12 +14,11 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 
-/** Wraps MediaPipe HandLandmarker in LIVE_STREAM mode (fully on-device, CPU). */
+/** Wraps MediaPipe HandLandmarker in LIVE_STREAM mode (fully on-device, CPU) supporting up to 2 hands. */
 class HandTracker(context: Context, private val listener: Listener) {
 
     interface Listener {
-        /** landmarks == null means no hand visible. Called on a background thread. */
-        fun onResults(landmarks: List<NormalizedLandmark>?, imageWidth: Int, imageHeight: Int)
+        fun onResults(allLandmarks: List<List<NormalizedLandmark>>, imageWidth: Int, imageHeight: Int)
         fun onError(message: String)
     }
 
@@ -31,13 +30,12 @@ class HandTracker(context: Context, private val listener: Listener) {
                 .setModelAssetPath(MODEL_FILE)
                 .setDelegate(Delegate.CPU)
                 .build()
-            // Lower confidence thresholds = the hand is "lost" less often during fast motion.
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(base)
-                .setNumHands(1)
-                .setMinHandDetectionConfidence(0.4f)
-                .setMinHandPresenceConfidence(0.35f)
-                .setMinTrackingConfidence(0.35f)
+                .setNumHands(2)
+                .setMinHandDetectionConfidence(0.3f)
+                .setMinHandPresenceConfidence(0.3f)
+                .setMinTrackingConfidence(0.3f)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setResultListener(this::onLandmarkerResult)
                 .setErrorListener(this::onLandmarkerError)
@@ -75,7 +73,7 @@ class HandTracker(context: Context, private val listener: Listener) {
     }
 
     private fun onLandmarkerResult(result: HandLandmarkerResult, input: MPImage) {
-        listener.onResults(result.landmarks().firstOrNull(), input.width, input.height)
+        listener.onResults(result.landmarks(), input.width, input.height)
     }
 
     private fun onLandmarkerError(error: RuntimeException) {

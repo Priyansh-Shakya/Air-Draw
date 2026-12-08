@@ -54,7 +54,7 @@ class CaptureService : LifecycleService(), HandTracker.Listener {
     private var loopJob: Job? = null
 
     interface HandListener {
-        fun onResults(landmarks: List<NormalizedLandmark>?, imageWidth: Int, imageHeight: Int)
+        fun onResults(allLandmarks: List<List<NormalizedLandmark>>, imageWidth: Int, imageHeight: Int)
         fun onError(message: String)
     }
 
@@ -154,25 +154,34 @@ class CaptureService : LifecycleService(), HandTracker.Listener {
 
         val finishedOk = suspendCancellableCoroutine<Boolean> { cont ->
             var recording: Recording? = null
+            var stopJob: Job? = null
+
             @SuppressLint("MissingPermission")
             recording = videoCapture.output
                 .prepareRecording(this, outputOptions)
                 .withAudioEnabled()
                 .start(ContextCompat.getMainExecutor(this)) { event ->
-                    if (event is VideoRecordEvent.Finalize) {
-                        if (event.hasError()) {
-                            android.util.Log.e("CaptureService", "Video recording error: ${event.error}")
+                    when (event) {
+                        is VideoRecordEvent.Start -> {
+                            stopJob = serviceScope.launch {
+                                delay(AppConfig.CLIP_DURATION_MS)
+                                recording?.stop()
+                            }
                         }
-                        if (cont.isActive) cont.resume(!event.hasError())
+                        is VideoRecordEvent.Finalize -> {
+                            stopJob?.cancel()
+                            if (event.hasError()) {
+                                android.util.Log.e("CaptureService", "Video recording error: ${event.error}")
+                            }
+                            if (cont.isActive) cont.resume(!event.hasError())
+                        }
                     }
                 }
 
-            serviceScope.launch {
-                delay(AppConfig.CLIP_DURATION_MS)
+            cont.invokeOnCancellation {
+                stopJob?.cancel()
                 recording?.stop()
             }
-
-            cont.invokeOnCancellation { recording?.stop() }
         }
 
         if (finishedOk && file.exists()) {
@@ -182,8 +191,8 @@ class CaptureService : LifecycleService(), HandTracker.Listener {
     }
 
     // ---- HandTracker.Listener ----
-    override fun onResults(landmarks: List<NormalizedLandmark>?, imageWidth: Int, imageHeight: Int) {
-        handListener?.onResults(landmarks, imageWidth, imageHeight)
+    override fun onResults(allLandmarks: List<List<NormalizedLandmark>>, imageWidth: Int, imageHeight: Int) {
+        handListener?.onResults(allLandmarks, imageWidth, imageHeight)
     }
 
     override fun onError(message: String) {

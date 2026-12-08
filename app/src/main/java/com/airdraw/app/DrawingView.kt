@@ -10,42 +10,47 @@ import android.util.AttributeSet
 import android.view.View
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import kotlin.math.acos
-import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Whiteboard/blackboard that is drawn on with hand gestures (camera is never shown).
+ * Whiteboard/blackboard drawn on with robust geometry-distinct hand gestures & state machine:
  *
- *  PINCH (thumb + index)                    -> draw
- *  PEACE sign (index + middle up)           -> erase strokes under the cursor
- *  SPREAD hand (all 5 fingers wide apart)   -> zoom mode: close hand toward a claw = zoom out,
- *                                              open/spread wider = zoom in. Make a fist to leave.
- *  anything else                            -> hover (cursor only)
+ *  PINCH (thumb + index < 0.25)        -> draw (checked first with hysteresis & lock)
+ *  PEACE SIGN (index + middle up)      -> erase (segment/point eraser)
+ *  FIST (all fingers curled)           -> pan / drag board
+ *  TWO OPEN PALMS                      -> zoom in (coming together) / zoom out (going away)
+ *  SINGLE OPEN PALM                    -> hover (safe resting position)
  */
 class DrawingView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    enum class Mode { NO_HAND, HOVER, DRAW, ERASE, ZOOM }
+    enum class Mode { NO_HAND, HOVER, DRAW, ERASE, ZOOM, PAN }
     enum class Brush(val label: String) {
         PEN("Pen"), MARKER("Marker"), NEON("Neon"), RAINBOW("Rainbow")
     }
 
-    private class Stroke(val color: Int, val width: Float, val brush: Brush) {
-        val points = ArrayList<PointF>()   // world coordinates
+    class Stroke(val color: Int, val width: Float, val brush: Brush) {
+        val points = ArrayList<PointF>()
         val path = Path()
 
-        fun add(x: Float, y: Float) {
-            if (points.isEmpty()) {
-                path.moveTo(x, y)
-            } else {
-                val l = points.last()
-                path.quadTo(l.x, l.y, (l.x + x) / 2f, (l.y + y) / 2f)
+        fun rebuildPath() {
+            path.reset()
+            if (points.isEmpty()) return
+            path.moveTo(points[0].x, points[0].y)
+            for (i in 1 until points.size) {
+                val l = points[i - 1]
+                val curr = points[i]
+                path.quadTo(l.x, l.y, (l.x + curr.x) / 2f, (l.y + curr.y) / 2f)
             }
+        }
+
+        fun add(x: Float, y: Float) {
             points.add(PointF(x, y))
+            rebuildPath()
         }
     }
 
@@ -63,7 +68,6 @@ class DrawingView @JvmOverloads constructor(
 
     init { setBackgroundColor(Color.WHITE) }
 
-    // ---- world <-> screen transform (for zoom) ----
     private var viewScale = 1f
     private var panX = 0f
     private var panY = 0f
@@ -75,16 +79,18 @@ class DrawingView @JvmOverloads constructor(
 
     private var cursorX = 0f
     private var cursorY = 0f
+    private var prevCursorX = 0f
+    private var prevCursorY = 0f
     private var lastSeenNs = 0L
-    private var drawLockUntil = 0L
 
-    // zoom state
-    private var zoomArm = 0
-    private var pinchHold = 0
-    private var zoomAx = 0f
-    private var zoomAy = 0f
-    private var uPrev = 0f
-    private var uSmooth = 0f
+    // State machine & debounce counters (requires 3 consecutive frames to switch mode)
+    private var targetModeCandidate = Mode.HOVER
+    private var candidateFrames = 0
+    private val debounceThreshold = 3
+
+    // Two-hand zoom state (coming together = zoom in, going away = zoom out)
+    private var zoomStartHandsDist = 0f
+    private var initialZoomScale = 1f
 
     private val filterX = OneEuroFilter()
     private val filterY = OneEuroFilter()
@@ -101,27 +107,89 @@ class DrawingView @JvmOverloads constructor(
         isFakeBoldText = true
     }
 
-    // ================= TUNING (all gesture thresholds live here) =================
-    private val pinchOn = 0.30f        // thumb-index distance / palm size to START drawing
-    private val pinchOff = 0.45f       // ... to STOP drawing (hysteresis)
-    private val extAngle = 145f        // finger "extended" if PIP angle above this
-    private val peaceFoldAngle = 135f  // ring/pinky count as "folded" if angle below this
-    private val spreadMin = 0.45f      // adjacent fingertip gap / palm size to enter zoom
-    private val zoomExitOpen = 0.20f   // fist (openness below this) leaves zoom mode
-    private val zoomGain = 2.5f        // zoom change per unit of hand openness
-    private val minZoom = 0.4f
-    private val maxZoom = 6f
-    private val eraseRadius = 45f      // screen px
-    private val minPointDistance = 3f  // screen px
-    private val edgeMargin = 0.10f     // camera-frame margin ignored so screen edges are reachable
-    private val lostGraceNs = 150_000_000L  // ignore hand dropouts shorter than this
-    private val lockAfterZoomNs = 350_000_000L
-    // ==============================================================================
+    // ================= TUNING (Hysteresis & Thresholds) =================
+    private val pinchOn = 0.25f
+    private val pinchOff = 0.40f
+    private val extAngle = 145f
+    private val peaceFoldAngle = 135f
+    private val eraseRadius = 40f
+    private val minPointDistance = 3f
+    private val edgeMargin = 0.10f
+    private val lostGraceNs = 150_000_000L
+    // ====================================================================
 
     private fun mapX(nx: Float) = ((nx - edgeMargin) / (1f - 2f * edgeMargin)).coerceIn(0f, 1f) * width
     private fun mapY(ny: Float) = ((ny - edgeMargin) / (1f - 2f * edgeMargin)).coerceIn(0f, 1f) * height
 
-    // ---------------------------------------------------------------- hand input
+    fun onHands(allLandmarks: List<List<NormalizedLandmark>>, imgW: Int, imgH: Int) {
+        if (allLandmarks.isEmpty()) {
+            onHandLost()
+            return
+        }
+
+        // Two hands detected -> Check for 2-hand open-palm zoom gesture!
+        if (allLandmarks.size >= 2) {
+            val hand1 = allLandmarks[0]
+            val hand2 = allLandmarks[1]
+            if (hand1.size >= 21 && hand2.size >= 21) {
+                if (isHandOpen(hand1) && isHandOpen(hand2)) {
+                    val now = System.nanoTime()
+                    lastSeenNs = now
+
+                    val dx = (hand1[0].x() - hand2[0].x()) * imgW
+                    val dy = (hand1[0].y() - hand2[0].y()) * imgH
+                    val handDist = sqrt(dx * dx + dy * dy)
+
+                    if (mode != Mode.ZOOM) {
+                        endStroke()
+                        zoomStartHandsDist = handDist
+                        initialZoomScale = viewScale
+                    }
+
+                    setMode(Mode.ZOOM)
+                    if (zoomStartHandsDist > 0f) {
+                        // Coming together (close to each other) = zoom in (ratio > 1)
+                        // Going away from each other = zoom out (ratio < 1)
+                        val zoomRatio = zoomStartHandsDist / handDist
+                        viewScale = (initialZoomScale * zoomRatio).coerceIn(0.4f, 6.0f)
+                    }
+
+                    cursorX = ((hand1[0].x() + hand2[0].x()) / 2f) * width
+                    cursorY = ((hand1[0].y() + hand2[0].y()) / 2f) * height
+                    onDebug?.invoke("2-Hand Zoom | dist: %.1f | scale: %.2fx".format(handDist, viewScale))
+                    invalidate()
+                    return
+                }
+            }
+        }
+
+        // Single hand processing (Draw, Erase, Pan, Hover)
+        onHand(allLandmarks[0], imgW, imgH)
+    }
+
+    private fun isHandOpen(lm: List<NormalizedLandmark>): Boolean {
+        // Rotation-invariant check: distance from wrist (0) to fingertip > distance from wrist (0) to MCP
+        fun isExt(tip: Int, mcp: Int): Boolean {
+            val dx = lm[tip].x() - lm[0].x()
+            val dy = lm[tip].y() - lm[0].y()
+            val dz = lm[tip].z() - lm[0].z()
+            val dTip = sqrt(dx * dx + dy * dy + dz * dz)
+
+            val mx = lm[mcp].x() - lm[0].x()
+            val my = lm[mcp].y() - lm[0].y()
+            val mz = lm[mcp].z() - lm[0].z()
+            val dMcp = sqrt(mx * mx + my * my + mz * mz)
+            return dTip > dMcp * 1.15f
+        }
+
+        val extIndex = isExt(8, 5)
+        val extMiddle = isExt(12, 9)
+        val extRing = isExt(16, 13)
+        val extPinky = isExt(20, 17)
+
+        val extCount = listOf(extIndex, extMiddle, extRing, extPinky).count { it }
+        return extCount >= 3
+    }
 
     fun onHand(lm: List<NormalizedLandmark>, imgW: Int, imgH: Int) {
         if (width == 0 || height == 0 || lm.size < 21) return
@@ -137,7 +205,6 @@ class DrawingView @JvmOverloads constructor(
             val dz = pz(a) - pz(b)
             return sqrt(dx * dx + dy * dy + dz * dz)
         }
-        // angle at joint b formed by a-b-c, in degrees (180 = straight)
         fun angle(a: Int, b: Int, c: Int): Float {
             val v1x = px(a) - px(b); val v1y = py(a) - py(b); val v1z = pz(a) - pz(b)
             val v2x = px(c) - px(b); val v2y = py(c) - py(b); val v2z = pz(c) - pz(b)
@@ -150,73 +217,73 @@ class DrawingView @JvmOverloads constructor(
         val palm = max(dist(0, 9), 1f)
         val pinchRatio = dist(4, 8) / palm
 
-        // Finger straightness (index, middle, ring, pinky) using 3D joint angles:
-        // works even if the hand is tilted toward the camera.
         val ang = floatArrayOf(angle(5, 6, 8), angle(9, 10, 12), angle(13, 14, 16), angle(17, 18, 20))
         val ext = BooleanArray(4) { ang[it] > extAngle }
+        val extCount = ext.count { it }
+
+        // 1. Peace sign (Erase): Index and middle up, ring and pinky folded
         val peace = ext[0] && ext[1] && ang[2] < peaceFoldAngle && ang[3] < peaceFoldAngle
 
-        // Hand openness (0 = fist, 1 = fully open) and finger spread.
-        val openRaw = (dist(0, 8) + dist(0, 12) + dist(0, 16) + dist(0, 20)) / 4f / palm
-        val u = ((openRaw - 1.0f) / 0.8f).coerceIn(0f, 1f)
-        val spread = (dist(8, 12) + dist(12, 16) + dist(16, 20)) / 3f / palm
-        val allExt = ext.all { it }
+        // 2. Fist (Pan): All 4 fingers curled, thumb not pinching
+        val fist = extCount == 0 && pinchRatio > pinchOff
 
-        // ---- decide mode ----
-        var zooming = mode == Mode.ZOOM
-        if (zooming) {
-            pinchHold = if (pinchRatio < pinchOn) pinchHold + 1 else 0
-            val fist = u < zoomExitOpen
-            if (fist || peace || pinchHold >= 8) {
-                if (fist) drawLockUntil = now + lockAfterZoomNs
-                pinchHold = 0
-                zoomArm = 0
-                zooming = false
-            }
+        // 3. Pinch (Draw): Thumb & index close together (with hysteresis), checked FIRST
+        pinching = if (pinching) pinchRatio < pinchOff else (pinchRatio < pinchOn)
+
+        val rawMode = when {
+            pinching -> Mode.DRAW
+            peace -> Mode.ERASE
+            fist -> Mode.PAN
+            else -> Mode.HOVER
         }
 
-        val newMode: Mode
-        if (zooming) {
-            newMode = Mode.ZOOM
+        // State Machine with 3-frame debounce & draw lock
+        val activeMode: Mode
+        if (mode == Mode.DRAW) {
+            if (pinching) {
+                activeMode = Mode.DRAW
+            } else {
+                activeMode = Mode.HOVER
+                pinching = false
+            }
         } else {
-            pinching = if (pinching) pinchRatio < pinchOff
-            else (pinchRatio < pinchOn && now >= drawLockUntil)
-            zoomArm = if (allExt && spread > spreadMin && !pinching) zoomArm + 1 else 0
-            newMode = when {
-                pinching -> Mode.DRAW
-                peace -> Mode.ERASE
-                zoomArm >= 4 -> Mode.ZOOM
-                else -> Mode.HOVER
+            if (rawMode == targetModeCandidate) {
+                candidateFrames++
+            } else {
+                targetModeCandidate = rawMode
+                candidateFrames = 1
+            }
+
+            activeMode = if (candidateFrames >= debounceThreshold) {
+                targetModeCandidate
+            } else {
+                mode
             }
         }
 
-        // ---- cursor position (thumb+index midpoint; index+middle for erase; palm for zoom) ----
-        val (a, b) = when (newMode) {
+        val (a, b) = when (activeMode) {
             Mode.ERASE -> 8 to 12
-            Mode.ZOOM -> 9 to 9
+            Mode.ZOOM -> 0 to 9
+            Mode.PAN -> 0 to 9
             else -> 4 to 8
         }
         val nx = (lm[a].x() + lm[b].x()) / 2f
         val ny = (lm[a].y() + lm[b].y()) / 2f
         val t = now
+        prevCursorX = cursorX
+        prevCursorY = cursorY
         cursorX = filterX.filter(mapX(nx), t)
         cursorY = filterY.filter(mapY(ny), t)
 
-        // entering zoom: freeze the anchor point
-        if (newMode == Mode.ZOOM && mode != Mode.ZOOM) {
-            endStroke()
-            zoomAx = cursorX
-            zoomAy = cursorY
-            uPrev = u
-            uSmooth = u
-            pinchHold = 0
-        }
+        setMode(activeMode)
 
-        setMode(newMode)
-
-        when (newMode) {
-            Mode.ZOOM -> updateZoom(u)
+        when (activeMode) {
             Mode.DRAW -> addDrawPoint()
+            Mode.PAN -> {
+                endStroke()
+                panX += (cursorX - prevCursorX)
+                panY += (cursorY - prevCursorY)
+            }
             Mode.ERASE -> {
                 endStroke()
                 eraseAtCursor()
@@ -224,24 +291,17 @@ class DrawingView @JvmOverloads constructor(
             else -> endStroke()
         }
 
-        onDebug?.invoke(
-            "pinch %.2f | I%d M%d R%d P%d | spread %.2f | open %.2f | zoom %.1fx".format(
-                pinchRatio,
-                if (ext[0]) 1 else 0, if (ext[1]) 1 else 0, if (ext[2]) 1 else 0, if (ext[3]) 1 else 0,
-                spread, u, viewScale
-            )
-        )
+        onDebug?.invoke("pinch %.2f | ext %d | mode %s".format(pinchRatio, extCount, activeMode.name))
         invalidate()
     }
 
     fun onHandLost() {
         val now = System.nanoTime()
-        // Ignore very short dropouts so a stroke is not cut in the middle of fast movement.
         if (mode != Mode.NO_HAND && now - lastSeenNs < lostGraceNs) return
         endStroke()
         pinching = false
-        zoomArm = 0
-        pinchHold = 0
+        zoomStartHandsDist = 0f
+        candidateFrames = 0
         filterX.reset()
         filterY.reset()
         setMode(Mode.NO_HAND)
@@ -253,19 +313,6 @@ class DrawingView @JvmOverloads constructor(
             mode = m
             onModeChanged?.invoke(m)
         }
-    }
-
-    private fun updateZoom(u: Float) {
-        uSmooth += (u - uSmooth) * 0.5f
-        val du = uSmooth - uPrev
-        uPrev = uSmooth
-        val newScale = (viewScale * exp(zoomGain * du)).coerceIn(minZoom, maxZoom)
-        // keep the world point under the anchor fixed
-        val wx = (zoomAx - panX) / viewScale
-        val wy = (zoomAy - panY) / viewScale
-        viewScale = newScale
-        panX = zoomAx - wx * viewScale
-        panY = zoomAy - wy * viewScale
     }
 
     private fun addDrawPoint() {
@@ -289,10 +336,36 @@ class DrawingView @JvmOverloads constructor(
         val wx = (cursorX - panX) / viewScale
         val wy = (cursorY - panY) / viewScale
         val r = eraseRadius / viewScale
-        strokes.removeAll { s -> s.points.any { hypot(it.x - wx, it.y - wy) < r } }
-    }
 
-    // ---------------------------------------------------------------- actions
+        val newStrokes = ArrayList<Stroke>()
+        for (s in strokes) {
+            var currentSubPoints: ArrayList<PointF>? = null
+            for (p in s.points) {
+                val dist = hypot(p.x - wx, p.y - wy)
+                if (dist < r) {
+                    if (currentSubPoints != null && currentSubPoints.isNotEmpty()) {
+                        val sub = Stroke(s.color, s.width, s.brush)
+                        for (sp in currentSubPoints) sub.add(sp.x, sp.y)
+                        newStrokes.add(sub)
+                        currentSubPoints = null
+                    }
+                } else {
+                    if (currentSubPoints == null) {
+                        currentSubPoints = ArrayList()
+                    }
+                    currentSubPoints.add(p)
+                }
+            }
+            if (currentSubPoints != null && currentSubPoints.isNotEmpty()) {
+                val sub = Stroke(s.color, s.width, s.brush)
+                for (sp in currentSubPoints) sub.add(sp.x, sp.y)
+                newStrokes.add(sub)
+            }
+        }
+        strokes.clear()
+        strokes.addAll(newStrokes)
+        for (s in strokes) s.rebuildPath()
+    }
 
     fun undo() {
         endStroke()
@@ -313,9 +386,6 @@ class DrawingView @JvmOverloads constructor(
         invalidate()
     }
 
-    // ---------------------------------------------------------------- rendering
-
-    /** "Ink" (black) shows as white on the dark board and vice-versa. */
     private fun resolve(c: Int): Int = when {
         darkBoard && c == Color.BLACK -> Color.WHITE
         !darkBoard && c == Color.WHITE -> Color.BLACK
@@ -414,14 +484,21 @@ class DrawingView @JvmOverloads constructor(
                 cursorPaint.alpha = 230
                 canvas.drawCircle(cursorX, cursorY, eraseRadius, cursorPaint)
             }
+            Mode.PAN -> {
+                cursorPaint.style = Paint.Style.STROKE
+                cursorPaint.strokeWidth = 5f
+                cursorPaint.color = Color.rgb(255, 152, 0)
+                cursorPaint.alpha = 230
+                canvas.drawCircle(cursorX, cursorY, 35f, cursorPaint)
+            }
             Mode.ZOOM -> {
                 cursorPaint.style = Paint.Style.STROKE
                 cursorPaint.strokeWidth = 5f
                 cursorPaint.color = Color.rgb(0, 150, 136)
                 cursorPaint.alpha = 230
-                canvas.drawCircle(zoomAx, zoomAy, 70f, cursorPaint)
+                canvas.drawCircle(cursorX, cursorY, 50f, cursorPaint)
                 textPaint.color = fg
-                canvas.drawText("%.1fx".format(viewScale), zoomAx, zoomAy - 90f, textPaint)
+                canvas.drawText("%.1fx".format(viewScale), cursorX, cursorY - 70f, textPaint)
             }
         }
     }
