@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+python-multipart
+boto3>=1.36
+cryptography>=42
+python-dotenv>=1.0
+imageio-ffmpeg>=0.6.0

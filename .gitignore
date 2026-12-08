@@ -1,0 +1,18 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+app/build/
+.DS_Store
+.env*
+
+# Python & FastAPI server
+python-server/uploads/
+python-server/__pycache__/
+python-server/venv/
+python-server/.venv/
+uploads/
+__pycache__/
+venv/
+.venv/
